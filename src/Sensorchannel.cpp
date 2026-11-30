@@ -172,8 +172,12 @@ void Sensorchannel::processAlarm(GroupObject &koAlarmL, GroupObject &koAlarmH, f
     }
 }
 
-void Sensorchannel::resetMinMax(GroupObject &koValue, GroupObject &koMin, GroupObject &koMax, const Dpt &dpt)
+void Sensorchannel::resetMinMax(GroupObject &koReset, GroupObject &koValue, GroupObject &koMin, GroupObject &koMax, const Dpt &dpt)
 {
+    // reset only on 1, a 0 is ignored (same as reset of rain gauge)
+    if (!koReset.value(DPT_Enable))
+        return;
+
     float value = koValue.value(dpt);
     koMin.valueNoSend(value, dpt);
     koMax.valueNoSend(value, dpt);
@@ -387,33 +391,39 @@ void Sensorchannel::loop_rain(int32_t rain)
 {
     if (rain >= 0)
     {
-        // detect overflow and other special cases
-        if(rain < 100)
+        // detect overflow and reset of the station counter (16 bit, 0.01 mm)
+        // compare with the last value since start, or after a restart with the value saved before
+        int32_t last = m_rain_last_recv_value >= 0 ? m_rain_last_recv_value : m_rain_last_recv_value_restored;
+        if (last >= 0 && rain < last)
         {
-            if(m_rain_last_recv_value > 65400)
+            if ((uint16_t)(rain - last) < 0x1000)
             {
-                // value overflow detected. Value Range 0xffff 
+                // counter wrapped at 0xFFFF and increased by less than 40.96 mm (also across a gap or restart)
                 m_rain_offset_value += 0x10000;
                 logDebugP("rain value overflow m_rain_offset_value += 0x10000");
             }
-            else if(m_rain_last_recv_value > 100)
+            else if (rain < 100)
             {
-                // rain gauge of station was reset (powercycle of station only)
-                m_rain_offset_value += m_rain_last_recv_value;
-                logDebugP("rain gauge of station was reset m_rain_offset_value += m_rain_last_recv_value %d", m_rain_last_recv_value);
+                // counter started again near 0: station was reset (power cycle)
+                m_rain_offset_value += last;
+                logDebugP("rain gauge of station was reset m_rain_offset_value += %d", last);
             }
-            else if(m_rain_last_recv_value < 0)
-            {
-                // here we detect the first received value when it below 1 => likly powercycle of station and knx device
-                // use the restored last recv value to add to the offset
-                // only if the value is lower than the restored one, otherwise only the knx device was restarted
-                if(m_rain_last_recv_value_restored > 0 && rain < m_rain_last_recv_value_restored)
-                {
-                    m_rain_offset_value += m_rain_last_recv_value_restored;
-                    logDebugP("power outage m_rain_offset_value += m_rain_last_recv_value_restored; %d", m_rain_last_recv_value_restored);
-                }
-            }
+            // otherwise implausible (outlier), ignored.
+            // Not detected: station reset while the device was off and >= 1 mm rain before the first value.
         }
+
+        // rain gauge was set before the first value after start (see setRain)
+        if (m_rain_set_pending >= 0)
+        {
+            m_rain_offset_value = m_rain_set_pending - rain;
+            m_rain_set_pending = -1;
+            m_rain_last_send_value = -1000;
+            m_rainflow_lastvalue = -1000; // new base for the rain rate
+            logDebugP("set RainGauge (pending) new offset %d", m_rain_offset_value);
+        }
+
+        // rain rate and rain detection use the corrected total, so overflow and station reset are no jumps
+        int32_t total = rain + m_rain_offset_value;
 
         // send the raw value (on change only)
         KoW90_SensorRainGaugeRaw_.valueCompare(rain * 0.01, RainKODPT);
@@ -422,9 +432,9 @@ void Sensorchannel::loop_rain(int32_t rain)
         // timeout for rain detection, 0 = disabled
         uint32_t rainTimeout = ParamW90_SensorRainTime_ * 60 * 1000;
 
-        if(m_rainflow_lastvalue < 0)
+        if(m_rainflow_lastvalue < 0 || total < m_rainflow_lastvalue) // init, or total decreased (outlier): new base, no negative rate
         {
-            m_rainflow_lastvalue = rain;
+            m_rainflow_lastvalue = total;
             m_rainflow_lastvalue_millis = millis();
             logDebugP("rainflow debug: init %d %d", m_rainflow_lastvalue, m_rainflow_lastvalue_millis);
         }
@@ -434,14 +444,14 @@ void Sensorchannel::loop_rain(int32_t rain)
             if(m_rainflow_lastvalue >= 0)
             {
                 logDebugP("rainflow debug >= 0");
-                int32_t raindelta = rain - m_rainflow_lastvalue;
+                int32_t raindelta = total - m_rainflow_lastvalue;
                 uint32_t delta = millis() - m_rainflow_lastvalue_millis; // overflow of millis tbd !!
                 if(delta > 30000)   // wait at least 30s
                 {
                     float rainflow = (raindelta * 1000.0 * 60 * 60) / 100 / delta;
                     KoW90_SensorRainFlow_.value(rainflow, RainFlowKODPT);
                     logDebugP("rainflow send >30s: %f", rainflow);
-                    m_rainflow_lastvalue = rain;
+                    m_rainflow_lastvalue = total;
                     m_rainflow_lastvalue_millis = millis();
                     logDebugP("rainflow send set %d %d", m_rainflow_lastvalue, m_rainflow_lastvalue_millis);
                 }
@@ -449,13 +459,13 @@ void Sensorchannel::loop_rain(int32_t rain)
         }
         if(rainTimeout && delayCheckMillis(m_rainflow_lastvalue_millis, rainTimeout))
         {
-                int32_t raindelta = rain - m_rainflow_lastvalue;
+                int32_t raindelta = total - m_rainflow_lastvalue;
                 uint32_t delta = millis() - m_rainflow_lastvalue_millis;
 
                 float rainflow = (raindelta * 1000.0 * 60 * 60) / 100 / delta;
                 KoW90_SensorRainFlow_.value(rainflow, RainFlowKODPT);
-                logDebugP("rainflow debug: rain %d m_rainflow_lastvalue %d, raindelta %d, delta %d, rainflow %f", rain, m_rainflow_lastvalue, raindelta, delta, rainflow);
-                m_rainflow_lastvalue = rain;
+                logDebugP("rainflow debug: rain %d m_rainflow_lastvalue %d, raindelta %d, delta %d, rainflow %f", total, m_rainflow_lastvalue, raindelta, delta, rainflow);
+                m_rainflow_lastvalue = total;
                 m_rainflow_lastvalue_millis = millis();
                 logDebugP("rainflow idle send set %d %d", m_rainflow_lastvalue, m_rainflow_lastvalue_millis);
         }
@@ -463,22 +473,26 @@ void Sensorchannel::loop_rain(int32_t rain)
 
         if(m_rain_last_recv_value != rain ) // the vaue changed THIS loop run
         {
-            if(m_rain_last_recv_value >= 0 && rainTimeout) // to see if it is really a new rain value, not the initalization from m_rain_last_recv_value
+            // only an increase of the total is rain, not a station reset or an outlier
+            if (total > m_rain_last_total)
             {
-               KoW90_SensorRain_.valueCompareTime(true, RainBoolKODPT, m_rainbool_last_send_millis, 5 * 60 * 1000);
+                if(m_rain_last_recv_value >= 0 && rainTimeout) // to see if it is really a new rain value, not the initalization from m_rain_last_recv_value
+                {
+                   KoW90_SensorRain_.valueCompareTime(true, RainBoolKODPT, m_rainbool_last_send_millis, 5 * 60 * 1000);
+                }
+                m_rain_last_recv_millis = millis();
             }
-
             m_rain_last_recv_value = rain;
-            m_rain_last_recv_millis = millis();
         }
         else if(rainTimeout && delayCheckMillis(m_rain_last_recv_millis, rainTimeout)) // if there has bee no change in rain value within the timeout
         {
             KoW90_SensorRain_.valueCompareTime(false, RainBoolKODPT, m_rainbool_last_send_millis, 5 * 60 * 1000); // signal inactive rain
         }
+        m_rain_last_total = total;
 
 
         // apply offset
-        rain += m_rain_offset_value;
+        rain = total;
 
 
         uint8_t send_cycle = ParamW90_SensorRainSendCycle_;
@@ -519,11 +533,20 @@ void Sensorchannel::setRain(double setvalue)
 {
     if(!isnan(setvalue) && setvalue >= 0)
     {
-        logDebugP("set RainGauge to %f , old offset %d", setvalue, m_rain_offset_value);
-        m_rain_offset_value = m_rain_offset_value - (((double)KoW90_SensorRainGauge4_.value(Dpt(14,0)) - setvalue )*100);
-        logDebugP("set RainGauge new offset %d", m_rain_offset_value);
+        int32_t target = lround(setvalue * 100); // 0.01 mm
+        if (m_rain_last_recv_value < 0)
+        {
+            // no counter value since start yet: apply with the first one (loop_rain)
+            m_rain_set_pending = target;
+            logDebugP("set RainGauge to %f, pending until first value", setvalue);
+            return;
+        }
+        // offset from the current counter value, not from the (float) KO value
+        m_rain_offset_value = target - m_rain_last_recv_value;
+        logDebugP("set RainGauge to %f, new offset %d", setvalue, m_rain_offset_value);
         // force sending of the new value, otherwise sending on change is blocked until the old value is exceeded
         m_rain_last_send_value = -1000;
+        m_rainflow_lastvalue = -1000; // new base for the rain rate
         loop_rain(m_hwSensors->GetRain(_channelIndex));
     }
 }
@@ -535,31 +558,31 @@ void Sensorchannel::processInputKo(GroupObject &ko)
     switch (RelKO(ko.asap()))
     {
         case W90_KoSensorTempMinMaxReset_:
-            resetMinMax(KoW90_SensorTemp_, KoW90_SensorTempMinValue_, KoW90_SensorTempMaxValue_, TempKODPT);
+            resetMinMax(ko, KoW90_SensorTemp_, KoW90_SensorTempMinValue_, KoW90_SensorTempMaxValue_, TempKODPT);
             break;
         case W90_KoSensorHumMinMaxReset_:
-            resetMinMax(KoW90_SensorHum_, KoW90_SensorHumMinValue_, KoW90_SensorHumMaxValue_, HumKODPT);
+            resetMinMax(ko, KoW90_SensorHum_, KoW90_SensorHumMinValue_, KoW90_SensorHumMaxValue_, HumKODPT);
             break;
         case W90_KoSensorAbsHumMinMaxReset_:
-            resetMinMax(KoW90_SensorAbsHum_, KoW90_SensorAbsHumMinValue_, KoW90_SensorAbsHumMaxValue_, AbsHumKODPT);
+            resetMinMax(ko, KoW90_SensorAbsHum_, KoW90_SensorAbsHumMinValue_, KoW90_SensorAbsHumMaxValue_, AbsHumKODPT);
             break;
         case W90_KoSensorDewPointMinMaxReset_:
-            resetMinMax(KoW90_SensorDewPoint_, KoW90_SensorDewPointMinValue_, KoW90_SensorDewPointMaxValue_, DewPointKODPT);
+            resetMinMax(ko, KoW90_SensorDewPoint_, KoW90_SensorDewPointMinValue_, KoW90_SensorDewPointMaxValue_, DewPointKODPT);
             break;
         case W90_KoSensorPressMinMaxReset_:
-            resetMinMax(KoW90_SensorPress_, KoW90_SensorPressMinValue_, KoW90_SensorPressMaxValue_, PressKODPT);
+            resetMinMax(ko, KoW90_SensorPress_, KoW90_SensorPressMinValue_, KoW90_SensorPressMaxValue_, PressKODPT);
             break;
         case W90_KoSensorLightMinMaxReset_:
-            resetMinMax(KoW90_SensorLight_, KoW90_SensorLightMinValue_, KoW90_SensorLightMaxValue_, LightKODPT);
+            resetMinMax(ko, KoW90_SensorLight_, KoW90_SensorLightMinValue_, KoW90_SensorLightMaxValue_, LightKODPT);
             break;
         case W90_KoSensorUVIMinMaxReset_:
-            resetMinMax(KoW90_SensorUVI_, KoW90_SensorUVIMinValue_, KoW90_SensorUVIMaxValue_, UviKODPT);
+            resetMinMax(ko, KoW90_SensorUVI_, KoW90_SensorUVIMinValue_, KoW90_SensorUVIMaxValue_, UviKODPT);
             break;
         case W90_KoSensorWindMinMaxReset_:
-            resetMinMax(KoW90_SensorWind_, KoW90_SensorWindMinValue_, KoW90_SensorWindMaxValue_, WindKODPT);
+            resetMinMax(ko, KoW90_SensorWind_, KoW90_SensorWindMinValue_, KoW90_SensorWindMaxValue_, WindKODPT);
             break;
         case W90_KoSensorGustMinMaxReset_:
-            resetMinMax(KoW90_SensorGust_, KoW90_SensorGustMinValue_, KoW90_SensorGustMaxValue_, GustKODPT);
+            resetMinMax(ko, KoW90_SensorGust_, KoW90_SensorGustMinValue_, KoW90_SensorGustMaxValue_, GustKODPT);
             break;
         case W90_KoSensorSetRainGauge4_:
             setRain(ko.value(Dpt(14,0)));

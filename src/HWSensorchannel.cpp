@@ -348,9 +348,7 @@ int32_t HWSensorchannel::ReadRain()
         return -1;
 
     data = m_modbus.getResponseBuffer(0);
-
-    if (data == 0xFFFF)
-        return -1;
+    // 0xFFFF (655.35 mm) is a valid counter value, the counter wraps to 0 after it
 
     logDebugP("Rain: %d x 0.01 l/m²", data);
     m_activity = true;

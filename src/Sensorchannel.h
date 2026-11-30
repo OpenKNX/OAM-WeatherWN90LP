@@ -87,6 +87,8 @@ class Sensorchannel : public OpenKNX::Channel
     int32_t m_rain_last_recv_value_restored = -1000;
     uint32_t m_rain_last_recv_millis = 0;
     int32_t m_rain_offset_value = 0;
+    int32_t m_rain_last_total = -1000; // corrected total of the last loop, 0.01 mm
+    int32_t m_rain_set_pending = -1; // setRain before the first value after start, 0.01 mm
 
     int32_t m_rainflow_lastvalue = -1000;
     uint32_t m_rainflow_lastvalue_millis = 0;
@@ -107,7 +109,7 @@ class Sensorchannel : public OpenKNX::Channel
     void processSend(GroupObject &ko, float value, const Dpt &dpt, uint32_t sendMillis, bool sendOnChange, float changeAmount, uint32_t &lastSendMillis, float &lastSendValue);
     void processMinMax(GroupObject &koMin, GroupObject &koMax, float value, const Dpt &dpt);
     void processAlarm(GroupObject &koAlarmL, GroupObject &koAlarmH, float value, float warnL, float warnH, uint32_t sendMillis, uint32_t &lastSendL, uint32_t &lastSendH);
-    void resetMinMax(GroupObject &koValue, GroupObject &koMin, GroupObject &koMax, const Dpt &dpt);
+    void resetMinMax(GroupObject &koReset, GroupObject &koValue, GroupObject &koMin, GroupObject &koMax, const Dpt &dpt);
 
     void loop_temperature(float temperature);
     void loop_humidity(float humidity);
